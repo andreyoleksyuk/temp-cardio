@@ -11,6 +11,7 @@
 """
 import csv, glob, io, json, os, re, shutil, signal, sqlite3, subprocess, sys
 import threading, time
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -331,6 +332,40 @@ class Sensors:
         return None
 
 
+# ---------------------------------------------------------------- данные для апплета панели
+class Live:
+    """Текущие показания и 10 минут истории процессора: файл в памяти (/run/user), не на диске."""
+    def __init__(self):
+        run = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+        self.path = os.path.join(run, "tempcardio.json") if os.path.isdir(run) else None
+        self.hist = deque(maxlen=600 // INTERVAL + 1)
+
+    def update(self, t, values, limits):
+        if not self.path:
+            return
+        temps = [k for k, v in values.items() if v[1] == "temp" and v[2]]
+        cpu = next((k for p in ("t:coretemp", "t:k10temp", "t:zenpower", "t:x86") for k in temps
+                    if k.startswith(p)), temps[0] if temps else None)
+        if cpu:
+            self.hist.append((t, round(values[cpu][3], 1)))
+        while self.hist and t - self.hist[0][0] > 600:
+            self.hist.popleft()
+        d = dict(t=t, cpu=cpu, history=list(self.hist), metrics=[
+            dict(key=k, name=n, grp=g, main=m, v=round(v, 1), hot=limits.get(k, (0, None))[1])
+            for k, (n, g, m, v) in values.items()])
+        try:
+            with open(self.path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False)
+            os.replace(self.path + ".tmp", self.path)
+        except OSError as e:
+            print("апплет: %s" % e, file=sys.stderr, flush=True)
+
+    def close(self):
+        for p in (self.path, self.path and self.path + ".tmp"):
+            if p and os.path.exists(p):
+                os.remove(p)
+
+
 # ---------------------------------------------------------------- хранилище
 class Store:
     def __init__(self):
@@ -543,14 +578,16 @@ def cmd_run():
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, lambda *_: stop.set())
     print("TempCardio пишет историю. Графики: " + URL, flush=True)
-    sensors = Sensors()
+    sensors, live = Sensors(), Live()
     sensors.read_all(), sensors.top_app()       # первая точка отсчёта для нагрузки
     flushed, pruned = time.monotonic(), 0
     nxt = time.monotonic() + INTERVAL
     while not stop.wait(max(0, nxt - time.monotonic())):
         nxt = max(nxt + INTERVAL, time.monotonic())
         try:
-            store.add(int(time.time()), sensors.read_all(), sensors.top_app(), sensors.limits)
+            now, vals = int(time.time()), sensors.read_all()
+            live.update(now, vals, sensors.limits)
+            store.add(now, vals, sensors.top_app(), sensors.limits)
             if time.monotonic() - flushed >= FLUSH_EVERY:
                 store.flush()
                 flushed = time.monotonic()
@@ -559,6 +596,7 @@ def cmd_run():
                 pruned = time.monotonic()
         except sqlite3.Error as e:
             print("база данных: %s" % e, file=sys.stderr, flush=True)
+    live.close()
     store.flush()
 
 
@@ -597,12 +635,13 @@ def cmd_limit():
 
 
 UNIT = os.path.expanduser("~/.config/systemd/user/tempcardio.service")
+APPLET = os.path.expanduser("~/.local/share/cinnamon/applets/tempcardio@nocontroldev")
 DESKTOP = os.path.expanduser("~/.local/share/applications/tempcardio.desktop")
 
 
 def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         f.write(text)
 
 
@@ -641,10 +680,17 @@ Categories=System;Monitor;
         sys.exit("Служба не запустилась. Подробности: journalctl --user -u tempcardio -n 30")
     print("Готово! Запись идёт и будет включаться сама при входе в систему.\n"
           "Графики: значок TempCardio в меню или " + URL)
+    if shutil.which("cinnamon"):
+        fresh = not os.path.exists(APPLET)
+        for name, text in APPLET_FILES.items():
+            write(os.path.join(APPLET, name), text)
+        print("\nАпплет: правый клик по панели - Апплеты - TempCardio - кнопка «+»." if fresh else
+              "\nАпплет обновлён. Если он уже на панели, выйди из системы и войди снова.")
 
 
 def cmd_uninstall():
     subprocess.call(["systemctl", "--user", "disable", "--now", "tempcardio"])
+    shutil.rmtree(APPLET, ignore_errors=True)
     for p in (UNIT, DESKTOP, os.path.join(DATA, "tempcardio.py")):
         if os.path.exists(p):
             os.remove(p)
@@ -656,6 +702,271 @@ def cmd_uninstall():
     else:
         print("TempCardio удалён. История осталась в " + DATA)
 
+
+APPLET_FILES = {
+    "metadata.json": r"""{
+  "uuid": "tempcardio@nocontroldev",
+  "name": "TempCardio",
+  "description": "Температура процессора на панели, мини-график и быстрый доступ к истории TempCardio",
+  "version": "1.0",
+  "icon": "utilities-system-monitor",
+  "max-instances": 1
+}
+""",
+    "settings-schema.json": r"""{
+  "head": { "type": "header", "description": "Что показывать на панели" },
+  "panel-mode": {
+    "type": "combobox", "default": "cpu", "description": "Показатель",
+    "options": {
+      "Температура процессора": "cpu",
+      "Процессор и обороты кулера": "cpu-fan",
+      "Процессор и его загрузка": "cpu-load",
+      "Самая высокая температура": "max"
+    }
+  },
+  "show-icon": { "type": "switch", "default": true, "description": "Показывать значок" }
+}
+""",
+    "icon-symbolic.svg": r"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M1 8.5h3.2L6 5l2 8 2.4-10.5L12 8.5h3" fill="none" stroke="#bebebe" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/></svg>
+""",
+    "applet.js": r"""// TempCardio: апплет панели Cinnamon. Датчики сам не опрашивает: раз в 2 секунды
+// читает маленький файл в памяти, который обновляет служба tempcardio.
+const Applet = imports.ui.applet;
+const PopupMenu = imports.ui.popupMenu;
+const Settings = imports.ui.settings;
+const Util = imports.misc.util;
+const ByteArray = imports.byteArray;
+const Gio = imports.gi.Gio;
+const GLib = imports.gi.GLib;
+const St = imports.gi.St;
+
+const URL = "http://127.0.0.1:8787/";
+const UNITS = { temp: "°C", load: "%", freq: "МГц", power: "Вт", fan: "об/мин" };
+const GROUPS = [["temp", "Температура"], ["load", "Загрузка"], ["freq", "Частота"],
+                ["power", "Мощность"], ["fan", "Вентиляторы"]];
+const RED = "#f0625f";
+
+class TempCardioApplet extends Applet.TextIconApplet {
+    constructor(metadata, orientation, panelHeight, instanceId) {
+        super(orientation, panelHeight, instanceId);
+        this.setAllowedLayout(Applet.AllowedLayout.BOTH);
+        this._icon = metadata.path + "/icon-symbolic.svg";
+        this._file = Gio.file_new_for_path(GLib.get_user_runtime_dir() + "/tempcardio.json");
+        this._data = null;
+        this._rowsKey = "";
+        this._rows = {};
+        this._holdSwitch = 0;
+        this._removed = false;
+
+        this.settings = new Settings.AppletSettings(this, metadata.uuid, instanceId);
+        this.settings.bind("panel-mode", "panelMode", () => this._showPanel());
+        this.settings.bind("show-icon", "showIcon", () => this._showIcon());
+
+        this.menuManager = new PopupMenu.PopupMenuManager(this);
+        this.menu = new Applet.AppletPopupMenu(this, orientation);
+        this.menuManager.addMenu(this.menu);
+        this._buildMenu();
+        this.menu.connect("open-state-changed", (m, open) => { if (open) this._showMenu(); });
+
+        this._showIcon();
+        this._showPanel();
+        this._tick();
+        this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
+            this._tick();
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    _showIcon() {
+        if (this.showIcon) this.set_applet_icon_symbolic_path(this._icon);
+        else this.hide_applet_icon();
+    }
+
+    _buildMenu() {
+        let item = new PopupMenu.PopupBaseMenuItem({ reactive: false });
+        this._box = new St.BoxLayout({ vertical: true, style: "spacing: 6px; width: 25em;" });
+        this._title = new St.Label({ style: "font-weight: bold;" });
+        this._graph = new St.DrawingArea({ style: "height: 90px;" });
+        this._graph.connect("repaint", area => this._draw(area));
+        this._list = new St.BoxLayout({ vertical: true, style: "spacing: 3px;" });
+        this._box.add_child(this._title);
+        this._box.add_child(this._graph);
+        this._box.add_child(this._list);
+        item.addActor(this._box, { expand: true, span: -1 });
+        this.menu.addMenuItem(item);
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._open = new PopupMenu.PopupIconMenuItem("Открыть графики", "utilities-system-monitor", St.IconType.SYMBOLIC);
+        this._open.connect("activate", () => Util.spawn(["xdg-open", URL]));
+        this.menu.addMenuItem(this._open);
+        this._switch = new PopupMenu.PopupSwitchMenuItem("Запись", false);
+        this._switch.connect("toggled", (i, on) => this._setService(on));
+        this.menu.addMenuItem(this._switch);
+    }
+
+    _setService(on) {
+        this._holdSwitch = Date.now() + 6000;       // даём службе время запуститься
+        try {
+            let p = Gio.Subprocess.new(["systemctl", "--user", on ? "start" : "stop", "tempcardio"],
+                                       Gio.SubprocessFlags.NONE);
+            p.wait_check_async(null, (proc, res) => {
+                if (this._removed) return;
+                try { proc.wait_check_finish(res); }
+                catch (e) {
+                    this._holdSwitch = 0;
+                    this._title.set_text("Не удалось переключить запись");
+                    global.logError("TempCardio: " + e.message);
+                }
+                if (!on) { this._data = null; this._refresh(); }
+            });
+        } catch (e) { global.logError("TempCardio: " + e.message); }
+    }
+
+    _tick() {
+        this._file.load_contents_async(null, (f, res) => {
+            if (this._removed) return;
+            let d = null;
+            try {
+                let [ok, bytes] = f.load_contents_finish(res);
+                if (ok) d = JSON.parse(ByteArray.toString(bytes));
+            } catch (e) { /* служба остановлена - файла нет */ }
+            // после сна или сбоя в файле могут лежать старые числа
+            if (d && Math.abs(Date.now() / 1000 - d.t) > 12) d = null;
+            this._data = d;
+            this._refresh();
+        });
+    }
+
+    _refresh() {
+        this._showPanel();
+        if (this.menu.isOpen) this._showMenu();
+    }
+
+    _find(test) { return this._data ? this._data.metrics.find(test) : undefined; }
+    _isHot(m) { return m && m.hot !== null && m.v >= m.hot; }
+
+    _format(m, short) {
+        let v = m.grp === "temp" || m.grp === "power" ? m.v.toFixed(short ? 0 : 1).replace(".", ",") : String(Math.round(m.v));
+        return short && m.grp === "temp" ? v + "°" : v + " " + UNITS[m.grp];
+    }
+
+    _showPanel() {
+        if (!this._data) {
+            this.set_applet_label("–");
+            this._applet_label.set_style(null);
+            this.set_applet_tooltip("TempCardio: запись остановлена");
+            return;
+        }
+        let cpu = this._find(m => m.key === this._data.cpu), main = cpu, extra = null;
+        if (this.panelMode === "max" || !main) {
+            main = this._data.metrics.filter(m => m.grp === "temp" && m.main)
+                .sort((a, b) => b.v - a.v)[0];
+        }
+        if (this.panelMode === "cpu-fan") extra = this._find(m => m.grp === "fan");
+        if (this.panelMode === "cpu-load") extra = this._find(m => m.key === "l:cpu");
+        let text = main ? this._format(main, true) : "?";
+        if (extra) {
+            let vertical = this._orientation === St.Side.LEFT || this._orientation === St.Side.RIGHT;
+            text += (vertical ? "\n" : "  ") + (vertical ? String(Math.round(extra.v)) : this._format(extra, true));
+        }
+        this.set_applet_label(text);
+        this._applet_label.set_style(this._isHot(main) ? "color: " + RED + "; font-weight: bold;" : null);
+        let tip = this._data.metrics.filter(m => m.grp === "temp" && m.main)
+            .map(m => m.name + ": " + this._format(m)).join("\n");
+        this.set_applet_tooltip(tip || "TempCardio: датчиков температуры не видно");
+    }
+
+    _showMenu() {
+        let d = this._data;
+        if (Date.now() > this._holdSwitch) this._switch.setToggleState(!!d);
+        this._graph.visible = !!d && d.history.length > 1;
+        this._list.visible = !!d;
+        this._open.setSensitive(!!d);               // без службы страница не откроется
+        this._title.visible = true;
+        if (!d) { this._title.set_text("Запись остановлена"); return; }
+        this._title.set_text("Процессор, последние 10 минут");
+        this._title.visible = this._graph.visible;
+
+        let order = m => /^t:(coretemp|k10temp|zenpower|x86)|:cpu$/.test(m.key) ? 0 : 1;
+        let shown = d.metrics.filter(m => m.main).sort((a, b) => order(a) - order(b));
+        let key = shown.map(m => m.key + m.name).join("|");
+        if (key !== this._rowsKey) {
+            this._rowsKey = key;
+            this._rows = {};
+            this._list.destroy_all_children();
+            for (let [grp, title] of GROUPS) {
+                let items = shown.filter(m => m.grp === grp);
+                if (!items.length) continue;
+                this._list.add_child(new St.Label({ text: title, style: "font-weight: bold; padding-top: 5px;" }));
+                for (let m of items) {
+                    let row = new St.BoxLayout({ style: "spacing: 12px;" });
+                    let value = new St.Label();
+                    row.add_child(new St.Label({ text: m.name, x_expand: true }));
+                    row.add_child(value);
+                    this._list.add_child(row);
+                    this._rows[m.key] = value;
+                }
+            }
+        }
+        for (let m of shown) {
+            let l = this._rows[m.key];
+            l.set_text((this._isHot(m) ? "▲ " : "") + this._format(m));
+            l.set_style(this._isHot(m) ? "color: " + RED + "; font-weight: bold;" : null);
+        }
+        this._graph.queue_repaint();
+    }
+
+    _draw(area) {
+        let cr = area.get_context();
+        try {
+            let d = this._data;
+            if (!d || d.history.length < 2) return;
+            let [w, h] = area.get_surface_size(), c = area.get_theme_node().get_foreground_color();
+            let k = global.ui_scale || 1, left = 34 * k, top = 8 * k, bottom = h - 8 * k;
+            let vals = d.history.map(p => p[1]), lo = Math.min(...vals), hi = Math.max(...vals);
+            if (hi - lo < 10) { let mid = (hi + lo) / 2; lo = mid - 5; hi = mid + 5; }
+            lo = Math.floor(lo / 5) * 5; hi = Math.ceil(hi / 5) * 5;
+            let X = t => left + (1 - (d.t - t) / 600) * (w - left - 3 * k);
+            let Y = v => bottom - (v - lo) / (hi - lo) * (bottom - top);
+            cr.setFontSize(11 * k);
+            cr.setLineWidth(1);
+            for (let v of [lo, hi]) {
+                cr.setSourceRGBA(c.red / 255, c.green / 255, c.blue / 255, 0.2);
+                cr.moveTo(left, Math.round(Y(v)) + 0.5); cr.lineTo(w, Math.round(Y(v)) + 0.5); cr.stroke();
+                cr.setSourceRGBA(c.red / 255, c.green / 255, c.blue / 255, 0.75);
+                cr.moveTo(0, Y(v) + 4 * k); cr.showText(v + "°");
+            }
+            let cpu = d.metrics.find(m => m.key === d.cpu), hot = cpu && cpu.hot !== null ? cpu.hot : Infinity;
+            cr.setLineWidth(2 * k);
+            for (let i = 1; i < d.history.length; i++) {
+                let a = d.history[i - 1], b = d.history[i];
+                if (b[0] - a[0] > 10) continue;     // пропуск записи
+                if (Math.max(a[1], b[1]) >= hot) cr.setSourceRGBA(0.94, 0.38, 0.37, 1);
+                else cr.setSourceRGBA(0.2, 0.55, 0.93, 1);
+                cr.moveTo(X(a[0]), Y(a[1])); cr.lineTo(X(b[0]), Y(b[1])); cr.stroke();
+            }
+        } finally { cr.$dispose(); }
+    }
+
+    on_applet_clicked() { this.menu.toggle(); }
+
+    on_orientation_changed(orientation) {
+        this._orientation = orientation;
+        this._showPanel();
+    }
+
+    on_applet_removed_from_panel() {
+        this._removed = true;
+        if (this._timer) GLib.source_remove(this._timer);
+        this._timer = 0;
+        this.settings.finalize();
+    }
+}
+
+function main(metadata, orientation, panelHeight, instanceId) {
+    return new TempCardioApplet(metadata, orientation, panelHeight, instanceId);
+}
+""",
+}
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="ru"><head><meta charset="utf-8"><title>TempCardio</title>

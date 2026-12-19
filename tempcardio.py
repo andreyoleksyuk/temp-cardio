@@ -3,6 +3,7 @@
 
   python3 tempcardio.py install     установить (автозапуск + значок в меню), без sudo
   python3 tempcardio.py sensors     показать, какие датчики видны
+  python3 tempcardio.py limit 95    свой предел температуры процессора (limit auto - вернуть)
   python3 tempcardio.py run         запустить вручную в терминале
   python3 tempcardio.py uninstall   удалить (история остаётся; --purge удалит и её)
 
@@ -37,10 +38,92 @@ def read_num(path):
         return None
 
 
+# ---------------------------------------------------------------- названия железа
+def clean(s):
+    s = re.sub(r"\((R|TM|r|tm)\)|\bCorporation\b|\bInc\.?(?=\s|$)|,? Ltd\.?", "", s or "")
+    return re.sub(r"\s+", " ", s).strip(" ,")
+
+
+class Hardware:
+    """Настоящие модели: процессор из /proc/cpuinfo, остальное из /sys и баз PCI."""
+    # Паспортный Tjmax. Ядро не сообщает его для AMD Zen, поэтому только проверенные серии.
+    TJMAX = [(r"Ryzen \d (PRO )?3\d{3}[UCH]", 105)]
+
+    def __init__(self):
+        raw = ""
+        for line in (read(os.environ.get("TEMPCARDIO_CPUINFO", "/proc/cpuinfo")) or "").splitlines():
+            if line.startswith("model name"):
+                raw = line.split(":", 1)[1]
+                break
+        raw = clean(raw)
+        self.apu = "Radeon" in raw              # графика внутри процессора
+        self.cpu = re.sub(r"( with Radeon.*| w/ Radeon.*| CPU)? ?(@.*)?$", "", raw)
+        self.cpu = re.sub(r" \d+-Core Processor$", "", self.cpu) or "Процессор"
+        self.tj, self.tj_src = None, ""
+        for rx, t in self.TJMAX:
+            if re.search(rx, self.cpu):
+                self.tj, self.tj_src = t, "паспорт процессора"
+        v = read_num(os.path.join(DATA, "limit.txt"))
+        self.manual = v is not None
+        if self.manual:
+            self.tj, self.tj_src = v, "задан вручную"
+        dmi = SYS + "/class/dmi/id/"
+        vendor = "ASUS" if "ASUS" in (read(dmi + "board_vendor") or "").upper() else clean(
+            read(dmi + "board_vendor"))
+        self.board = clean(vendor + " " + (read(dmi + "board_name") or ""))
+        self.cache = {}
+
+    def pci(self, dev):
+        """Название PCI-устройства: сначала база amdgpu.ids, затем lspci."""
+        dev = os.path.realpath(dev)
+        if dev not in self.cache:
+            self.cache[dev] = self._pci(dev)
+        return self.cache[dev]
+
+    @staticmethod
+    def _pci(dev):
+        ids = [(read(dev + "/" + f) or "").replace("0x", "").upper()
+               for f in ("vendor", "device", "revision")]
+        if ids[0] == "1002":
+            for line in (read("/usr/share/libdrm/amdgpu.ids") or "").splitlines():
+                f = [x.strip() for x in line.split(",", 2)]
+                if len(f) == 3 and f[0].upper() == ids[1] and f[1].upper() == ids[2].zfill(2):
+                    return clean(f[2])
+        try:
+            out = subprocess.run(["lspci", "-vmm", "-s", os.path.basename(dev)], timeout=5,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 universal_newlines=True).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        f = dict(x.split(":\t", 1) for x in out.splitlines() if ":\t" in x)
+        name = f.get("Device", "")
+        if not name or re.match(r"Device [0-9a-f]{4}$", name):
+            return ""
+        vendor = re.sub(r"^Advanced Micro Devices.*", "AMD", f.get("Vendor", ""))
+        vendor = re.sub(r" (Semiconductor|Technology|Technologies) .*", "", vendor)
+        return clean(vendor + " " + name)
+
+    def gpu(self, dev, integrated):
+        return (self.pci(dev) or "Видеокарта AMD") + (
+            " (встроена в процессор)" if integrated else "")
+
+    def disk(self, d):
+        for p in [d + "/device/model"] + glob.glob(d + "/device/nvme/nvme*/model"):
+            if read(p):
+                return clean(read(p))
+        return ""
+
+    def wifi(self):
+        devs = [os.path.dirname(p) + "/device" for p in glob.glob(SYS + "/class/net/*/wireless")]
+        return self.pci(devs[0]) if len(devs) == 1 else ""
+
+
 # ---------------------------------------------------------------- датчики
 # Замер: {ключ: (название, группа, показывать_сразу, значение)}
 class Sensors:
     def __init__(self):
+        self.hw = Hardware()
+        self.limits = {}        # ключ: (предел, с какой температуры красить, источник)
         self.cpu_prev = None
         self.procs_prev = {}
         self.procs_at = None
@@ -58,14 +141,31 @@ class Sensors:
                 print("датчик %s: %s" % (part.__name__, e), file=sys.stderr)
         return out
 
+    def set_limit(self, key, lim, src, hot=None):
+        if key not in self.limits:
+            self.limits[key] = (lim, hot or (min(90, lim - 10) if lim else 90), src if lim else "")
+
+    def cpu_limit(self, key, d=None, n=None):
+        """Предел: ручной, затем из датчика (Intel, старые AMD), затем из паспорта."""
+        v = read_num("%s/%s_crit" % (d, n)) if d else None
+        if v and 70000 <= v <= 125000 and not self.hw.manual:
+            self.set_limit(key, v / 1000, "датчик процессора")
+        else:
+            self.set_limit(key, self.hw.tj, self.hw.tj_src)
+
     def hwmon(self, out):
-        cores = []
+        hw, cores = self.hw, []
         for d in sorted(glob.glob(SYS + "/class/hwmon/hwmon*")):
             # спящую видеокарту не будим
             if read(d + "/device/power/runtime_status") == "suspended":
                 continue
             chip = read(d + "/name") or "?"
             dev = os.path.basename(os.path.realpath(d + "/device"))
+            apu, gname = False, ""
+            if chip == "amdgpu":
+                labels = {read(p) for p in glob.glob(d + "/temp*_label")}
+                apu = hw.apu and not labels & {"junction", "mem"}
+                gname = hw.gpu(d + "/device", apu)
             for p in sorted(glob.glob(d + "/temp*_input")):
                 v = read_num(p)
                 if v is None or not 0 < v / 1000 < 150:
@@ -76,57 +176,77 @@ class Sensors:
                 if chip == "coretemp" and label.startswith("Core"):
                     cores.append(v)
                     continue
-                name, main = self.temp_name(chip, label, n)
-                if name:
-                    out["t:%s:%s:%s" % (chip, dev, label or n)] = (name, "temp", main, v)
+                name, main = self.temp_name(chip, label, n, gname, d)
+                key = "t:%s:%s:%s" % (chip, dev, label or n)
+                out[key] = (name, "temp", main, v)
+                if key not in self.limits:
+                    if apu or chip in ("coretemp", "k10temp", "zenpower"):
+                        self.cpu_limit(key, None if apu else d, n)  # встроенная графика - тот же кристалл
+                    elif chip in ("amdgpu", "nouveau", "nvme"):
+                        crit, mx = (read_num("%s/%s_%s" % (d, n, x)) for x in ("crit", "max"))
+                        crit = crit / 1000 if crit and 60000 <= crit <= 125000 else None
+                        if chip == "nvme":
+                            mx = mx / 1000 if mx and 50000 <= mx <= 110000 else None
+                            if crit or mx:
+                                self.set_limit(key, crit or mx, "SSD", mx or crit - 5)
+                        else:
+                            self.set_limit(key, crit, "видеокарта")
             for p in sorted(glob.glob(d + "/fan*_input")):
                 v = read_num(p)
                 if v is not None and 0 <= v < 20000:
                     n = os.path.basename(p)[:-6]
                     label = read(d + "/" + n + "_label")
-                    nm = "Вентилятор видеокарты" if chip == "amdgpu" else (
-                        "Вентилятор " + (label or n[3:]))
+                    nm = "Кулер видеокарты" if chip == "amdgpu" else (
+                        "Кулер процессора" if label == "cpu_fan" else
+                        "Кулер видеокарты" if label == "gpu_fan" else
+                        "Кулер " + (label or n[3:]))
+                    if chip != "amdgpu" and hw.board:
+                        nm += " (%s)" % hw.board
                     out["f:%s:%s:%s" % (chip, dev, n)] = (nm, "fan", 1, v)
             if chip == "amdgpu":
                 v = read_num(d + "/device/gpu_busy_percent")
                 if v is not None:
-                    out["l:amdgpu:" + dev] = ("Видеокарта AMD", "load", 1, v)
+                    out["l:amdgpu:" + dev] = (gname, "load", 1, v)
                 v = read_num(d + "/freq1_input")
                 if v is not None:
-                    out["c:amdgpu:" + dev] = ("Видеокарта AMD", "freq", 1, v / 1e6)
+                    out["c:amdgpu:" + dev] = (gname, "freq", 1, v / 1e6)
                 v = read_num(d + "/power1_average") or read_num(d + "/power1_input")
                 if v is not None:
-                    out["p:amdgpu:" + dev] = ("Видеокарта AMD", "power", 1, v / 1e6)
+                    out["p:amdgpu:" + dev] = (gname, "power", 1, v / 1e6)
         if cores:
-            out["t:coremax"] = ("Самое горячее ядро", "temp", 0, max(cores))
+            out["t:coremax"] = (hw.cpu + ", самое горячее ядро", "temp", 0, max(cores))
+            self.cpu_limit("t:coremax")
         if not any(k.startswith(("t:coretemp", "t:k10temp", "t:zenpower")) for k in out):
             for z in glob.glob(SYS + "/class/thermal/thermal_zone*"):
                 v = read_num(z + "/temp")
                 if read(z + "/type") == "x86_pkg_temp" and v and 0 < v / 1000 < 150:
-                    out["t:x86_pkg_temp"] = ("Процессор", "temp", 1, v / 1000)
+                    out["t:x86_pkg_temp"] = (hw.cpu, "temp", 1, v / 1000)
+                    self.cpu_limit("t:x86_pkg_temp")
 
-    @staticmethod
-    def temp_name(chip, label, n):
+    def temp_name(self, chip, label, n, gname, d):
+        cpu = self.hw.cpu
         if chip == "coretemp":
-            return "Процессор", 1
+            return cpu, 1
         if chip in ("k10temp", "zenpower"):
             if label in ("Tctl", "Tdie", ""):
-                return ("Процессор" if label != "Tdie" else "Процессор (Tdie)",
+                return (cpu if label != "Tdie" else cpu + " (Tdie)",
                         int(label != "Tdie"))
-            return "Процессор " + label, 0
+            return cpu + " " + label, 0
         if chip == "amdgpu":
-            return {"edge": ("Видеокарта AMD", 1), "junction": ("Видеокарта AMD, hot spot", 1),
-                    "mem": ("Видеопамять AMD", 0)}.get(label, ("Видеокарта AMD " + label, 0))
+            return {"edge": (gname, 1), "junction": (gname + ", hot spot", 1),
+                    "mem": (gname + ", память", 0)}.get(label, (gname + " " + label, 0))
         if chip == "nouveau":
-            return "Видеокарта NVIDIA", 1
+            return self.hw.pci(d + "/device") or "Видеокарта NVIDIA", 1
         if chip == "nvme":
-            return ("SSD", 1) if label in ("Composite", "") else ("SSD " + label, 0)
+            nm = ("SSD " + self.hw.disk(d)).strip()
+            return (nm, 1) if label in ("Composite", "") else (nm + ", " + label, 0)
         if chip == "drivetemp":
-            return "Диск", 1
+            return ("Диск " + self.hw.disk(d)).strip(), 1
         if chip.startswith(("iwlwifi", "mt7", "ath", "rtw")):
-            return "Wi-Fi", 0
+            w = self.hw.wifi()
+            return (w if re.search("wi-?fi|wireless|802", w, re.I) else ("Wi-Fi " + w).strip()), 0
         if chip == "acpitz":
-            return "Плата (ACPI)", 0
+            return ("Плата " + self.hw.board).strip(), 0
         return (chip + " " + (label or n)), 0
 
     def cpu(self, out):
@@ -136,13 +256,13 @@ class Sensors:
             total, idle = sum(nums), nums[3] + nums[4]
             if self.cpu_prev and total > self.cpu_prev[0]:
                 busy = 1 - (idle - self.cpu_prev[1]) / (total - self.cpu_prev[0])
-                out["l:cpu"] = ("Процессор", "load", 1, max(0, min(100, busy * 100)))
+                out["l:cpu"] = (self.hw.cpu, "load", 1, max(0, min(100, busy * 100)))
             self.cpu_prev = (total, idle)
         fr = [read_num(p) for p in
               glob.glob(SYS + "/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq")]
         fr = [f for f in fr if f]
         if fr:
-            out["c:cpu"] = ("Процессор (среднее по ядрам)", "freq", 1, sum(fr) / len(fr) / 1000)
+            out["c:cpu"] = (self.hw.cpu + ", среднее по ядрам", "freq", 1, sum(fr) / len(fr) / 1000)
 
     def nvidia(self, out):
         if not self.nvsmi or time.monotonic() < self.nv_next:
@@ -156,7 +276,7 @@ class Sensors:
         try:
             r = subprocess.run(
                 [self.nvsmi, "--format=csv,noheader,nounits", "--query-gpu=index,"
-                 "temperature.gpu,utilization.gpu,clocks.gr,power.draw"],
+                 "temperature.gpu,utilization.gpu,clocks.gr,power.draw,name"],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
                 universal_newlines=True)
         except subprocess.TimeoutExpired:
@@ -168,9 +288,10 @@ class Sensors:
         busy = False
         for row in r.stdout.splitlines():
             f = [x.strip() for x in row.split(",")]
-            if len(f) < 5:
+            if len(f) < 6:
                 continue
-            nm = "Видеокарта NVIDIA" + ("" if f[0] == "0" else " " + f[0])
+            nm = f[5]
+            self.set_limit("t:nvidia:" + f[0], None, "")
             for key, grp, s in (("t", "temp", f[1]), ("l", "load", f[2]),
                                 ("c", "freq", f[3]), ("p", "power", f[4])):
                 try:
@@ -220,26 +341,42 @@ class Store:
         self.db.executescript("""
             PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS metrics(id INTEGER PRIMARY KEY, key TEXT UNIQUE,
-                name TEXT, grp TEXT, main INT);
+                name TEXT, grp TEXT, main INT, lim REAL, hot REAL, src TEXT);
             CREATE TABLE IF NOT EXISTS samples(mid INT, t INT, v REAL,
                 PRIMARY KEY(mid,t)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS apps(id INTEGER PRIMARY KEY, name TEXT UNIQUE);
             CREATE TABLE IF NOT EXISTS top(t INTEGER PRIMARY KEY, app INT);""")
+        have = [c[1] for c in self.db.execute("PRAGMA table_info(metrics)")]
+        for col in ("lim REAL", "hot REAL", "src TEXT"):    # история от первой версии
+            if col.split()[0] not in have:
+                self.db.execute("ALTER TABLE metrics ADD COLUMN " + col)
+        self.db.commit()
+        self.seen = {}
         self.ids = {k: i for i, k in self.db.execute("SELECT id,key FROM metrics")}
         self.apps = {n: i for i, n in self.db.execute("SELECT id,name FROM apps")}
         self.buf, self.topbuf = [], []
 
-    def add(self, t, values, app):
+    def describe(self, key, name, grp, main, limit):
+        """Записать или обновить название и предел; двум одинаковым дать номер."""
+        if key not in self.ids:
+            self.ids[key] = self.db.execute("INSERT INTO metrics(key,name,grp,main) VALUES(?,?,?,?)",
+                                            (key, "", grp, main)).lastrowid
+        mid, shown, n = self.ids[key], name, 1
+        taken = {r[0] for r in self.db.execute(
+            "SELECT name FROM metrics WHERE grp=? AND id<>?", (grp, mid))}
+        while shown in taken:
+            n += 1
+            shown = "%s #%d" % (name, n)
+        self.db.execute("UPDATE metrics SET name=?, main=?, lim=?, hot=?, src=? WHERE id=?",
+                        (shown, main) + limit + (mid,))
+
+    def add(self, t, values, app, limits):
         with self.lock:
             for key, (name, grp, main, v) in values.items():
-                if key not in self.ids:
-                    n = self.db.execute("SELECT count(*) FROM metrics WHERE grp=? AND "
-                                        "(name=? OR name LIKE ?)", (grp, name, name + " #%")).fetchone()[0]
-                    if n:
-                        name = "%s #%d" % (name, n + 1)
-                    self.ids[key] = self.db.execute(
-                        "INSERT INTO metrics(key,name,grp,main) VALUES(?,?,?,?)",
-                        (key, name, grp, main)).lastrowid
+                about = (name, grp, main, limits.get(key, (None, None, "")))
+                if self.seen.get(key) != about:
+                    self.describe(key, *about)
+                    self.seen[key] = about
                 self.buf.append((self.ids[key], t, round(v, 1)))
             if app:
                 if app not in self.apps:
@@ -273,13 +410,14 @@ class Store:
         c = self.reader()
         try:
             ms = []
-            for mid, key, name, grp, main in c.execute(
-                    "SELECT id,key,name,grp,main FROM metrics ORDER BY id").fetchall():
+            for mid, key, name, grp, main, lim, hot, src in c.execute(
+                    "SELECT id,key,name,grp,main,lim,hot,src FROM metrics ORDER BY id").fetchall():
                 pts = c.execute(
-                    "SELECT t-t%?, min(v), round(avg(v),1), max(v), count(*) FROM samples "
+                    "SELECT t-t%?, min(v), round(avg(v),1), max(v), count(*), "
+                    "sum(v>=?) FROM samples "
                     "WHERE mid=? AND t BETWEEN ? AND ? GROUP BY 1 ORDER BY 1",
-                    (step, mid, a, b)).fetchall()
-                ms.append(dict(id=mid, key=key, name=name, grp=grp, main=main, pts=pts,
+                    (step, 1e9 if hot is None else hot, mid, a, b)).fetchall()
+                ms.append(dict(id=mid, key=key, name=name, grp=grp, main=main, pts=pts, lim=lim, hot=hot, src=src,
                                gap=max(3 * step, 45 if ":nvidia:" in key else 10)))
             astep = max(INTERVAL, (b - a) // 150)
             best = {}
@@ -297,7 +435,7 @@ class Store:
                 else:
                     segs.append([t, t + astep, nm])
             first = c.execute("SELECT min(t) FROM top").fetchone()[0]
-            return dict(a=a, b=b, step=step, now=int(time.time()), metrics=ms, apps=segs,
+            return dict(a=a, b=b, step=step, iv=INTERVAL, now=int(time.time()), metrics=ms, apps=segs,
                         first=first)
         finally:
             c.close()
@@ -412,7 +550,7 @@ def cmd_run():
     while not stop.wait(max(0, nxt - time.monotonic())):
         nxt = max(nxt + INTERVAL, time.monotonic())
         try:
-            store.add(int(time.time()), sensors.read_all(), sensors.top_app())
+            store.add(int(time.time()), sensors.read_all(), sensors.top_app(), sensors.limits)
             if time.monotonic() - flushed >= FLUSH_EVERY:
                 store.flush()
                 flushed = time.monotonic()
@@ -430,11 +568,32 @@ def cmd_sensors():
     time.sleep(1)
     units = dict(temp="°C", load="%", freq="МГц", power="Вт", fan="об/мин")
     vals = s.read_all()
-    for name, grp, _, v in vals.values():
-        print("%-34s %8.1f %s" % (name, v, units[grp]))
+    titles = dict(temp="Температура", load="Загрузка", freq="Частота", power="Мощность",
+                  fan="Вентиляторы")
+    for g in titles:
+        rows = [(k, v) for k, v in vals.items() if v[1] == g]
+        if rows:
+            print("\n" + titles[g])
+        for k, (name, _, _, v) in rows:
+            lim, _, src = s.limits.get(k, (None, None, ""))
+            print("  %-58s %7.1f %s%s" % (name, v, units[g],
+                  "   предел %g °C (%s)" % (lim, src) if lim else ""))
     if not any(v[1] == "temp" for v in vals.values()):
         print("\nТемпературных датчиков не видно. Попробуй: sudo apt install lm-sensors && "
               "sudo sensors-detect, затем перезагрузи ноутбук.")
+
+
+def cmd_limit():
+    arg, path = (sys.argv[2:] or [""])[0], os.path.join(DATA, "limit.txt")
+    if arg == "auto":
+        if os.path.exists(path):
+            os.remove(path)
+    elif arg.isdigit() and 50 <= int(arg) <= 125:
+        write(path, arg + "\n")
+    else:
+        sys.exit("Пример: python3 tempcardio.py limit 95   или   limit auto")
+    subprocess.call(["systemctl", "--user", "restart", "tempcardio"])
+    print("Готово, обнови страницу с графиками.")
 
 
 UNIT = os.path.expanduser("~/.config/systemd/user/tempcardio.service")
@@ -504,7 +663,7 @@ PAGE = r"""<!DOCTYPE html>
 <link rel="icon" href="data:,">
 <style>
 :root{color-scheme:light;--page:#f5f5f4;--card:#fff;--ink:#191919;--mut:#666;--grid:#e8e8e6;--line:#d6d6d3;
---s1:#257de0;--s2:#f47230;--s3:#00b894;--s4:#f2a600;--s5:#ee7fac;--s6:#008a17;--s7:#6a4ce2;--s8:#ec4647}
+--hot:#dc3c3d;--s1:#257de0;--s2:#f47230;--s3:#00b894;--s4:#f2a600;--s5:#ee7fac;--s6:#008a17;--s7:#6a4ce2;--s8:#ec4647}
 @media(prefers-color-scheme:dark){:root{color-scheme:dark;--page:#111;--card:#191919;--ink:#efefef;--mut:#9c9c9c;--grid:#2a2a2a;--line:#3a3a3a;
 --s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263}}
 *{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--ink);font:15px/1.45 Ubuntu,system-ui,sans-serif}
@@ -523,11 +682,11 @@ button:hover,.btn:hover{border-color:var(--mut)}button[aria-pressed=true]{backgr
 canvas{display:block;width:100%;cursor:crosshair;touch-action:pan-y}
 #tip{position:fixed;pointer-events:none;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:8px 10px;font-size:13px;box-shadow:0 3px 12px #0003;display:none;z-index:5;max-width:320px}
 #tip div{display:flex;gap:8px;align-items:center}#tip i{width:10px;height:3px;background:var(--c);flex:none}#tip b{margin-left:auto;padding-left:12px;font-variant-numeric:tabular-nums}
-.tables{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:12px}
+
 .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:14px;margin-top:8px}
 th{font-weight:500;color:var(--mut);text-align:right}td{text-align:right;font-variant-numeric:tabular-nums}
 th:first-child,td:first-child{text-align:left}th,td{padding:5px 6px;border-bottom:1px solid var(--grid);white-space:nowrap}
-#msg{display:none}
+#msg{display:none}td.hot{color:var(--hot);font-weight:600}
 </style></head><body><main>
 <div class="bar" style="margin-top:0"><h1>TempCardio</h1><span class="mut" id="range"></span><span class="sp"></span><span class="mut" id="state" role="status"></span></div>
 <div class="bar" id="ctl"></div>
@@ -574,16 +733,17 @@ function render(){
   const c=el('canvas',{'data-g':g,style:`height:${h+(g=='temp'?30:0)}px`,role:'img','aria-label':t+', '+u+'. Значения в таблице ниже'});bind(c);
   return el('section',{class:'card'},el('div',{class:'head'},el('h2',{},t+', '+u),el('span',{class:'sp'}),...has.filter(m=>m.grp==g).map(m=>el('button',{class:'lg','aria-pressed':shown(m),style:`--c:var(${m.c})`,onclick:()=>{vis[m.key]=!shown(m);try{localStorage.tcVis=JSON.stringify(vis)}catch(e){}render()}},el('i'),m.name))),c)}))}
  draw();
- const rows=has.map(m=>{let lo=1/0,hi=-1/0,s=0,n=0,at=0;for(const p of m.pts){lo=Math.min(lo,p[1]);if(p[3]>hi){hi=p[3];at=p[0]}s+=p[2]*p[4];n+=p[4]}const g=G.find(g=>g[0]==m.grp);return[G.indexOf(g),el('tr',{},el('td',{},m.name+', '+g[2]),...[m.pts.at(-1)[2],lo,s/n,hi].map(v=>el('td',{},num(v,m.grp))),el('td',{},fmt(at)))]}).sort((a,b)=>a[0]-b[0]);
- $('stats').replaceChildren(el('tr',{},...['Датчик',end==null?'Сейчас':'В конце','Мин','Средн','Макс','Когда макс'].map(x=>el('th',{},x))),...rows.map(r=>r[1]))}
+ const rows=has.map(m=>{let lo=1/0,hi=-1/0,s=0,n=0,at=0,hs=0;for(const p of m.pts){lo=Math.min(lo,p[1]);if(p[3]>hi){hi=p[3];at=p[0]}s+=p[2]*p[4];n+=p[4];hs+=p[5]}const g=G.find(g=>g[0]==m.grp);return[G.indexOf(g),el('tr',{},el('td',{},m.name+', '+g[2]),...[m.pts.at(-1)[2],lo,s/n,hi].map(v=>el('td',m.hot!=null&&v>=m.hot?{class:'hot'}:{},num(v,m.grp))),el('td',{},fmt(at)),el('td',m.src?{title:'Источник: '+m.src}:{},m.lim?num(m.lim,'x'):'–'),el('td',{},m.hot==null?'–':hs?dur(hs*D.iv)+' (от '+Math.round(m.hot)+' °C)':'нет'))]}).sort((a,b)=>a[0]-b[0]);
+ $('stats').replaceChildren(el('tr',{},...['Датчик',end==null?'Сейчас':'В конце','Мин','Средн','Макс','Когда макс','Предел','Горячо'].map(x=>el('th',{},x))),...rows.map(r=>r[1]))}
 function apps(r){const c=v=>v?Math.round(v[0])+' / '+Math.round(v[1]):'–';$('apps').replaceChildren(el('tr',{},...['Программа','Время','Процессор, °C','Видеокарта, °C'].map(x=>el('th',{},x))),...r.map(x=>el('tr',{},el('td',{},x.app),el('td',{},dur(x.sec)),el('td',{},c(x.cpu)),el('td',{},c(x.gpu)))),...(r.length?[el('tr',{},el('td',{class:'mut',colspan:4},'Температуры: средняя / максимальная'))]:[el('tr',{},el('td',{class:'mut',colspan:4},'Пока нет заметной нагрузки'))]))}
 function ticks(lo,hi,n){const r=(hi-lo)/n,p=10**Math.floor(Math.log10(r)),s=[1,2,5,10].find(k=>k*p>=r)*p,o=[];for(let v=Math.floor(lo/s)*s;v<hi+s;v+=s)o.push(v);return o}
 const X=(t,w)=>L+(t-D.a)/(D.b-D.a)*(w-L-RP);
 function draw(){if(!D)return;document.querySelectorAll('canvas').forEach(c=>{
  const g=c.dataset.g,w=c.clientWidth,H=c.clientHeight,dp=devicePixelRatio||1;c.width=w*dp;c.height=H*dp;const x=c.getContext('2d');x.scale(dp,dp);x.font='12px Ubuntu,system-ui,sans-serif';
- const strip=g=='temp'?30:0,top=8,bot=H-22-strip,ms=D.metrics.filter(m=>m.grp==g&&m.pts.length&&shown(m));
+ const strip=g=='temp'?30:0,top=g=='temp'?22:8,bot=H-22-strip,ms=D.metrics.filter(m=>m.grp==g&&m.pts.length&&shown(m));
  let lo=1/0,hi=-1/0;ms.forEach(m=>m.pts.forEach(p=>{lo=Math.min(lo,p[1]);hi=Math.max(hi,p[3])}));
  if(!ms.length){lo=0;hi=100}if(g=='load'){lo=0;hi=100}else if(g!='temp')lo=0;else if(hi-lo<10){hi+=5;lo-=5}if(hi<=lo)hi=lo+1;
+ const lims=[];if(g=='temp')ms.filter(m=>m.lim&&!/nvme/.test(m.key)).forEach(m=>{const l=lims.find(l=>l.v==m.lim);l?l.n++:lims.push({v:m.lim,name:m.name,n:1});hi=Math.max(hi,m.lim)});
  const ty=g=='load'?[0,50,100]:ticks(lo,hi,g=='temp'?6:2);lo=ty[0];hi=ty.at(-1);const Y=v=>bot-(v-lo)/(hi-lo)*(bot-top);
  x.lineWidth=1;x.textBaseline='middle';x.textAlign='right';ty.forEach(v=>{x.strokeStyle=css('--grid');x.beginPath();const y=Math.round(Y(v))+.5;x.moveTo(L,y);x.lineTo(w-RP,y);x.stroke();x.fillStyle=css('--mut');x.fillText(v.toLocaleString('ru'),L-8,y)});
  const st=[10,30,60,120,300,600,1800,3600,7200,14400,21600,43200,86400,172800,432000].find(s=>(D.b-D.a)/s<=w/105)||864e3,off=new Date(D.a*1000).getTimezoneOffset()*60;
@@ -591,6 +751,11 @@ function draw(){if(!D)return;document.querySelectorAll('canvas').forEach(c=>{
  ms.forEach(m=>{const col=css(m.c);let seg=[];const out=()=>{if(!seg.length)return;x.fillStyle=col;x.globalAlpha=.18;x.beginPath();seg.forEach((p,i)=>x[i?'lineTo':'moveTo'](X(p[0],w),Y(p[3])));[...seg].reverse().forEach(p=>x.lineTo(X(p[0],w),Y(p[1])));x.fill();x.globalAlpha=1;
   if(seg.length==1){x.beginPath();x.arc(X(seg[0][0],w),Y(seg[0][2]),1.5,0,7);x.fill()}else{x.strokeStyle=col;x.lineWidth=2;x.lineJoin='round';x.beginPath();seg.forEach((p,i)=>x[i?'lineTo':'moveTo'](X(p[0],w),Y(p[2])));x.stroke()}seg=[]};
   m.pts.forEach(p=>{if(seg.length&&p[0]-seg.at(-1)[0]>m.gap)out();seg.push(p)});out()});
+ const red=css('--hot');x.lineCap='round';
+ ms.filter(m=>m.hot!=null).forEach(m=>{x.strokeStyle=red;x.lineWidth=4;x.beginPath();let prev=null;m.pts.forEach(p=>{if(p[3]<m.hot){prev=null;return}const q=X(p[0],w);if(prev!=null&&p[0]-prev<=m.gap)x.lineTo(q,Y(p[3]));else{x.moveTo(q,Y(p[3]));x.lineTo(q+.1,Y(p[3]))}prev=p[0]});x.stroke()});x.lineCap='butt';
+ lims.forEach(l=>{const y=Math.round(Y(l.v))+.5;x.strokeStyle=red;x.lineWidth=1.5;x.setLineDash([7,5]);x.beginPath();x.moveTo(L,y);x.lineTo(w-RP,y);x.stroke();x.setLineDash([]);x.fillStyle=css('--ink');x.textAlign='left';x.fillText('Предел '+l.v+' °C'+(lims.length>1?' · '+l.name:''),L+6,y-9)});
+ if(g=='temp'){let b=null;ms.forEach(m=>m.pts.forEach(p=>{if(!b||p[3]>b.p[3])b={p,m}}));if(b){const h=b.m.hot!=null&&b.p[3]>=b.m.hot,q=X(b.p[0],w),y=Y(b.p[3]),t='Пик '+num(b.p[3],g)+' °C';x.beginPath();x.arc(q,y,4.5,0,7);x.fillStyle=h?red:css('--ink');x.fill();x.strokeStyle=css('--card');x.lineWidth=2;x.stroke();
+  const tw=x.measureText(t).width,right=q+tw+22<w-RP,bx=right?q+9:q-tw-19;let by=y-10;const c=lims.find(l=>by-9<Y(l.v)+2&&by+9>Y(l.v)-18);if(c)by=bx>L+(lims.length>1?330:110)?Y(c.v)-11:y+16;x.fillStyle=css('--card');x.globalAlpha=.88;x.fillRect(bx,by-9,tw+10,18);x.globalAlpha=1;x.fillStyle=css('--ink');x.textAlign='left';x.fillText(t,bx+5,by)}}
  if(strip){D.apps.forEach(([a,b,n])=>{const p=Math.max(L,X(a,w)),q=Math.min(w-RP,X(b,w));if(q-p<1)return;x.fillStyle=css('--grid');x.fillRect(p,bot+8,Math.max(1,q-p-2),18);if(q-p>34){x.save();x.beginPath();x.rect(p,bot+8,q-p-4,18);x.clip();x.fillStyle=css('--ink');x.textAlign='left';x.fillText(n,p+6,bot+17.5);x.restore()}})}
  if(drag){x.fillStyle=css('--s1');x.globalAlpha=.15;x.fillRect(Math.min(...drag),top,Math.abs(drag[1]-drag[0]),bot-top);x.globalAlpha=1}
  if(hover!=null){const q=X(hover,w);x.strokeStyle=css('--mut');x.lineWidth=1;x.beginPath();x.moveTo(q,top);x.lineTo(q,bot);x.stroke();ms.forEach(m=>{const p=near(m);if(p){x.beginPath();x.arc(X(p[0],w),Y(p[2]),4,0,7);x.fillStyle=css(m.c);x.fill();x.strokeStyle=css('--card');x.lineWidth=2;x.stroke()}})}
@@ -611,7 +776,7 @@ onresize=draw;matchMedia('(prefers-color-scheme:dark)').onchange=draw;ctl();load
 """
 
 if __name__ == "__main__":
-    cmds = dict(run=cmd_run, sensors=cmd_sensors, install=cmd_install, uninstall=cmd_uninstall)
+    cmds = dict(run=cmd_run, limit=cmd_limit, sensors=cmd_sensors, install=cmd_install, uninstall=cmd_uninstall)
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd not in cmds:
         sys.exit(__doc__)
